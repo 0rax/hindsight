@@ -39,6 +39,7 @@ client = Hindsight(
     base_url="http://localhost:8888",  # Hindsight API URL
     timeout=30.0,                       # Request timeout in seconds
     # api_key="your-api-key",          # Optional bearer token
+    # ssl_ca_cert="/path/to/ca.pem",   # Optional CA bundle, for a server signed by a private CA
 )
 
 # Core operations

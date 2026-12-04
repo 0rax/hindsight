@@ -9,6 +9,7 @@ import asyncio
 import json
 import math
 import random
+import ssl
 import warnings
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
@@ -240,6 +241,22 @@ def _retry_after_seconds(e: "ApiException") -> float | None:
         return None
 
 
+def _ssl_context(configuration: hindsight_client_api.Configuration) -> ssl.SSLContext:
+    """Build the TLS context the generated client uses, from the same Configuration.
+
+    Mirrors ``RESTClientObject._ensure_session`` in ``hindsight_client_api/rest.py``, so the
+    handwritten routes verify the server like the generated ones: against ``ssl_ca_cert``, with
+    ``cert_file``/``key_file`` as client certificate, and not at all when ``verify_ssl`` is off.
+    """
+    context = ssl.create_default_context(cafile=configuration.ssl_ca_cert)
+    if configuration.cert_file:
+        context.load_cert_chain(configuration.cert_file, keyfile=configuration.key_file)
+    if not configuration.verify_ssl:
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+    return context
+
+
 class Hindsight:
     """
     High-level, easy-to-use Hindsight API client.
@@ -316,6 +333,7 @@ class Hindsight:
         timeout: float = 300.0,
         user_agent: str | None = None,
         max_attempts: int = DEFAULT_MAX_ATTEMPTS,
+        ssl_ca_cert: str | None = None,
     ):
         """
         Initialize the Hindsight client.
@@ -333,11 +351,15 @@ class Hindsight:
                 when the server reports it is at capacity (429/503). 1 disables
                 retrying. Waits honour ``Retry-After`` and are jittered; writes are
                 never retried here.
+            ssl_ca_cert: Path to a PEM file of CA certificates to verify the server's
+                certificate against, for a server whose certificate a private CA signed.
+                It replaces the system trust store for calls to this server. Defaults to
+                the system trust store.
         """
         # Generated routes already start with a slash, like the handwritten bank
         # routes. Normalize once so a URL copied with a trailing slash works for both.
         base_url = base_url.rstrip("/")
-        config = hindsight_client_api.Configuration(host=base_url, access_token=api_key)
+        config = hindsight_client_api.Configuration(host=base_url, access_token=api_key, ssl_ca_cert=ssl_ca_cert)
         self._api_client = hindsight_client_api.ApiClient(config)
         # Prefix rather than replace, so the server still learns the client version behind an
         # integration. Before, a caller's value replaced the default and the version was lost.
@@ -503,6 +525,20 @@ class Hindsight:
         """Close the API client (async version)."""
         if self._api_client:
             await self._api_client.close()
+
+    def _api_session(self) -> aiohttp.ClientSession:
+        """Open a session for a handwritten route to the Hindsight server.
+
+        The bank create and bank config routes send their own requests instead of going
+        through the generated client. They used to open ``aiohttp.ClientSession(trust_env=True)``
+        with aiohttp's default TLS context, so ``ssl_ca_cert`` (and ``verify_ssl``/``cert_file``
+        on the Configuration) only reached generated calls: against a server whose certificate a
+        private CA signed, ``create_bank`` failed with CERTIFICATE_VERIFY_FAILED while ``retain``
+        worked. The session is still per call, as before; only its TLS context changes.
+        """
+        connector = aiohttp.TCPConnector(ssl=_ssl_context(self._api_client.configuration))
+        # trust_env matches the generated client, so HTTP(S)_PROXY applies to these routes too.
+        return aiohttp.ClientSession(connector=connector, trust_env=True)
 
     def get_version(self) -> VersionResponse:
         """
@@ -1137,7 +1173,7 @@ class Hindsight:
         url = f"{self._base_url}/v1/default/banks/{quote(bank_id, safe='')}"
         # Keep integration attribution and configured headers consistent with generated calls.
         headers = self._api_client.default_headers.copy()
-        async with aiohttp.ClientSession(trust_env=True) as session:
+        async with self._api_session() as session:
             async with session.put(
                 url, json=body, headers=headers, timeout=aiohttp.ClientTimeout(total=self._timeout)
             ) as resp:
@@ -3259,7 +3295,9 @@ class Hindsight:
             # Object stores return signed URLs. Preserve their query string and
             # keep Hindsight's configured auth headers off the storage request.
             # trust_env matches the generated client, so HTTP(S)_PROXY also
-            # reaches the storage host.
+            # reaches the storage host. It keeps aiohttp's default TLS context too,
+            # not _api_session(): the storage host is not the Hindsight server, so
+            # ssl_ca_cert, which replaces the system trust store, would reject it.
             async with aiohttp.ClientSession(trust_env=True) as session:
                 async with session.get(
                     URL(download_url, encoded=True), timeout=aiohttp.ClientTimeout(total=self._timeout)
@@ -3520,7 +3558,7 @@ class Hindsight:
         url = f"{self._base_url}/v1/default/banks/{quote(bank_id, safe='')}/config"
         # Keep integration attribution and configured headers consistent with generated calls.
         headers = self._api_client.default_headers.copy()
-        async with aiohttp.ClientSession(trust_env=True) as session:
+        async with self._api_session() as session:
             async with session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=self._timeout)) as resp:
                 resp.raise_for_status()
                 return await resp.json()
@@ -3948,7 +3986,7 @@ class Hindsight:
         url = f"{self._base_url}/v1/default/banks/{quote(bank_id, safe='')}/config"
         # Keep integration attribution and configured headers consistent with generated calls.
         headers = self._api_client.default_headers.copy()
-        async with aiohttp.ClientSession(trust_env=True) as session:
+        async with self._api_session() as session:
             async with session.patch(
                 url, json={"updates": updates}, headers=headers, timeout=aiohttp.ClientTimeout(total=self._timeout)
             ) as resp:
@@ -3981,7 +4019,7 @@ class Hindsight:
         url = f"{self._base_url}/v1/default/banks/{quote(bank_id, safe='')}/config"
         # Keep integration attribution and configured headers consistent with generated calls.
         headers = self._api_client.default_headers.copy()
-        async with aiohttp.ClientSession(trust_env=True) as session:
+        async with self._api_session() as session:
             async with session.delete(url, headers=headers, timeout=aiohttp.ClientTimeout(total=self._timeout)) as resp:
                 resp.raise_for_status()
                 return await resp.json()
